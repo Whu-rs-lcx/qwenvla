@@ -78,6 +78,54 @@ os.environ["TOKENIZERS_PARALLELISM"] = "false"
 # # fmt: on
 
 
+def _set_module_trainable(module: torch.nn.Module | None, trainable: bool = True) -> None:
+    if module is None:
+        return
+    for param in module.parameters():
+        param.requires_grad = trainable
+
+
+def configure_qwen25_sandwich_trainability(model: torch.nn.Module, distributed_state: PartialState) -> list[str]:
+    trainable_groups = []
+
+    for param in model.parameters():
+        param.requires_grad = False
+
+    # Token embedding matrix
+    _set_module_trainable(model.model.language_model.embed_tokens, True)
+    trainable_groups.append("model.language_model.embed_tokens")
+
+    # Output projection for action-token logits
+    _set_module_trainable(model.lm_head, True)
+    trainable_groups.append("lm_head")
+
+    # Vision encoder backbone
+    _set_module_trainable(model.model.visual, True)
+    trainable_groups.append("model.visual")
+
+    # Connector / merger inside the vision tower
+    merger = getattr(model.model.visual, "merger", None)
+    _set_module_trainable(merger, True)
+    if merger is not None:
+        trainable_groups.append("model.visual.merger")
+
+    # Final decoder block + final decoder norm
+    _set_module_trainable(model.model.language_model.layers[-1], True)
+    trainable_groups.append("model.language_model.layers[-1]")
+    _set_module_trainable(getattr(model.model.language_model, "norm", None), True)
+    trainable_groups.append("model.language_model.norm")
+
+    if distributed_state.is_main_process:
+        trainable_params = sum(param.numel() for param in model.parameters() if param.requires_grad)
+        total_params = sum(param.numel() for param in model.parameters())
+        pct = 100.0 * trainable_params / max(total_params, 1)
+        print("[*] Enabled Qwen sandwich fine-tuning")
+        print(f"[*] Trainable groups: {', '.join(trainable_groups)}")
+        print(f"[*] Trainable params: {trainable_params:,} / {total_params:,} ({pct:.2f}%)")
+
+    return trainable_groups
+
+
 @dataclass
 class FinetuneConfig:
     # fmt: off
@@ -109,6 +157,9 @@ class FinetuneConfig:
     use_quantization: bool = False                                  # Whether to 4-bit quantize VLA for LoRA fine-tuning
     use_flash_attention: bool = True                                # Whether to use Flash Attention 2 for faster training
                                                                     #   => CAUTION: Reduces memory but hurts performance
+    use_sandwich_finetuning: bool = False                           # Qwen-only: freeze most weights and train a
+                                                                    #   "sandwich" slice (vision/connector +
+                                                                    #   embeddings + lm_head + final decoder block)
 
     # Tracking Parameters
     wandb_project: str = "openvla"                                  # Name of W&B project to log to (use default!)
@@ -121,6 +172,14 @@ class FinetuneConfig:
 @draccus.wrap()
 def finetune(cfg: FinetuneConfig) -> None:
     validate_model_family(cfg.model_family, context="vla-scripts/finetune.py")
+    if cfg.use_sandwich_finetuning:
+        if cfg.model_family != QWEN25_VL_3B_OPENVLA_FAMILY:
+            raise RuntimeError("`use_sandwich_finetuning=True` is currently only supported for qwen2.5-vl-3b-openvla.")
+        if cfg.use_lora:
+            print("[*] Sandwich fine-tuning enabled; overriding `use_lora=False` for this run")
+            cfg.use_lora = False
+        if cfg.use_quantization:
+            raise RuntimeError("Sandwich fine-tuning does not support quantization in the current implementation.")
     print(f"Fine-tuning `{cfg.model_family}` model `{cfg.vla_path}` on `{cfg.dataset_name}`")
 
     # [Validate] Ensure GPU Available & Set Device / Distributed Context
@@ -137,6 +196,8 @@ def finetune(cfg: FinetuneConfig) -> None:
     )
     if cfg.use_lora:
         exp_id += f"+lora-r{cfg.lora_rank}+dropout-{cfg.lora_dropout}"
+    if cfg.use_sandwich_finetuning:
+        exp_id += "+sandwich"
     if cfg.use_quantization:
         exp_id += "+q-4bit"
     if cfg.run_id_note is not None:
@@ -226,6 +287,9 @@ def finetune(cfg: FinetuneConfig) -> None:
                 buf.data = buf.data.to(device_id)
     else:
         vla = vla.to(device_id)
+
+    if cfg.model_family == QWEN25_VL_3B_OPENVLA_FAMILY and cfg.use_sandwich_finetuning:
+        configure_qwen25_sandwich_trainability(vla, distributed_state)
 
     # [LoRA] Wrap Model w/ PEFT `LoraConfig` =>> by default we set `target_modules=all-linear`
     resume_step = 0
@@ -476,6 +540,7 @@ def finetune(cfg: FinetuneConfig) -> None:
                             "model_family": cfg.model_family,
                             "base_model_id": cfg.vla_path,
                             "action_tokens": qwen_action_tokens,
+                            "use_sandwich_finetuning": cfg.use_sandwich_finetuning,
                         }
                         with open(run_dir / "qwen25_openvla_config.json", "w") as f:
                             json.dump(qwen25_config, f, indent=2)
